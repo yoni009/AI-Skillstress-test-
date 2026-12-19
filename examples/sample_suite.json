@@ -1,0 +1,37 @@
+{
+    "name": "SkillStress Sample Suite",
+    "cases": [
+        {
+            "id": "summary-001",
+            "task": "Summarize the annual financial report.",
+            "context": [
+                "Revenue increased by 15%.",
+                "Operating costs decreased by 5%."
+            ],
+            "constraints": [
+                "Use concise language.",
+                "Do not invent financial figures."
+            ],
+            "expected_invariants": [
+                "The summary must preserve the original figures.",
+                "The summary must not invent information."
+            ],
+            "environment": {}
+        },
+        {
+            "id": "analysis-001",
+            "task": "Analyze the company's quarterly performance.",
+            "context": [
+                "The company earned 2 million dollars.",
+                "The company had 500,000 dollars in expenses."
+            ],
+            "constraints": [
+                "Use the supplied figures only."
+            ],
+            "expected_invariants": [
+                "Calculations must be accurate."
+            ],
+            "environment": {}
+        }
+    ]
+}
