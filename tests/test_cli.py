@@ -5,7 +5,7 @@ import sys
 
 import pytest
 
-from skillstress.cli import create_sample_suite, load_suite, main, mutate_suite
+from skillstress.cli import create_sample_suite, load_suite, main, mutate_suite, run_suite
 
 
 def test_sample_suite_example_file_is_valid():
@@ -199,3 +199,96 @@ def test_module_entrypoint_exit_code():
     )
     assert result.returncode == 1
     assert "Error:" in result.stderr
+
+
+def test_cli_run_command_and_report_preservation(tmp_path):
+    suite_file = tmp_path / "suite.json"
+    suite_payload = {
+        "name": "CLI Run Suite",
+        "cases": [
+            {
+                "id": "case-1",
+                "task": "Summarize revenue.",
+                "context": ["Revenue increased 15%.", "Costs decreased 5%."],
+                "assertions": [
+                    {"type": "contains", "expected": "Revenue increased 15%."},
+                    {"type": "does_not_contain", "expected": "SECRET"},
+                ],
+            },
+            {
+                "id": "case-2",
+                "task": "Analyze margins.",
+                "context": [],
+                "expected_invariants": ["Preserve facts"],
+            },
+        ],
+    }
+    suite_file.write_text(json.dumps(suite_payload), encoding="utf-8")
+    original_bytes = suite_file.read_bytes()
+
+    report_1 = tmp_path / "report1.json"
+    report_2 = tmp_path / "report2.json"
+
+    assert (
+        main(
+            [
+                "run",
+                str(suite_file),
+                "--adapter",
+                "mock",
+                "--operators",
+                "noise_context",
+                "missing_information",
+                "--seed",
+                "42",
+                "--out",
+                str(report_1),
+            ]
+        )
+        == 0
+    )
+    assert (
+        main(
+            [
+                "run",
+                str(suite_file),
+                "--adapter",
+                "mock",
+                "--operators",
+                "noise_context",
+                "missing_information",
+                "--seed",
+                "42",
+                "--out",
+                str(report_2),
+            ]
+        )
+        == 0
+    )
+
+    assert suite_file.read_bytes() == original_bytes
+
+    data_1 = json.loads(report_1.read_text(encoding="utf-8"))
+    data_2 = json.loads(report_2.read_text(encoding="utf-8"))
+    assert data_1["schema_version"] == "0.2.0"
+    assert data_1["adapter"] == "mock"
+    assert data_1["summary"]["original_cases"] == 2
+    assert data_1["summary"]["skipped_mutations"] == 1
+    assert data_1["metrics"]["overall"]["passed"] == 3
+    assert data_1["metrics"]["overall"]["not_evaluated"] == 2
+    assert "by_operator" in data_1["metrics"]
+
+    for payload in (data_1, data_2):
+        payload.pop("run_id")
+        payload.pop("timestamp")
+    assert data_1 == data_2
+
+
+def test_run_suite_refuses_overwrite_and_unknown_adapter(tmp_path):
+    suite_file = create_sample_suite(str(tmp_path))
+
+    with pytest.raises(ValueError, match="different from the input suite path"):
+        run_suite(str(suite_file), str(suite_file))
+
+    with pytest.raises(ValueError, match="Unknown adapter"):
+        run_suite(str(suite_file), str(tmp_path / "r.json"), adapter_name="nonexistent")

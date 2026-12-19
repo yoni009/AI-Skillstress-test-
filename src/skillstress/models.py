@@ -2,7 +2,22 @@
 
 from copy import deepcopy
 import math
+import re
 from typing import Any
+
+SUPPORTED_ASSERTION_TYPES = (
+    "contains",
+    "does_not_contain",
+    "exact_match",
+    "regex_match",
+    "minimum_length",
+    "maximum_length",
+)
+
+_STRING_ASSERTION_TYPES = frozenset(
+    {"contains", "does_not_contain", "exact_match", "regex_match"}
+)
+_LENGTH_ASSERTION_TYPES = frozenset({"minimum_length", "maximum_length"})
 
 
 def _validate_json_value(value: Any, path: str = "environment") -> None:
@@ -28,6 +43,73 @@ def _validate_json_value(value: Any, path: str = "environment") -> None:
     )
 
 
+def validate_assertion(assertion: Any, index: int | None = None) -> dict[str, Any]:
+    """Validate a single structured assertion dictionary and return a copy."""
+    prefix = f"assertions[{index}]" if index is not None else "assertion"
+
+    if not isinstance(assertion, dict):
+        raise TypeError(f"{prefix} must be a dictionary")
+
+    if "type" not in assertion:
+        raise ValueError(f"{prefix} missing required field: type")
+    assertion_type = assertion["type"]
+    if not isinstance(assertion_type, str):
+        raise TypeError(f"{prefix}.type must be a string")
+    if assertion_type not in SUPPORTED_ASSERTION_TYPES:
+        raise ValueError(
+            f"{prefix}.type '{assertion_type}' is not supported "
+            f"(choose from {', '.join(SUPPORTED_ASSERTION_TYPES)})"
+        )
+
+    if "expected" not in assertion:
+        raise ValueError(f"{prefix} missing required field: expected")
+    expected = assertion["expected"]
+
+    if assertion_type in _STRING_ASSERTION_TYPES:
+        if not isinstance(expected, str):
+            raise TypeError(
+                f"{prefix}.expected must be a string for '{assertion_type}'"
+            )
+        if assertion_type == "regex_match":
+            try:
+                re.compile(expected)
+            except re.error as error:
+                raise ValueError(
+                    f"{prefix}.expected is not a valid regex: {error}"
+                ) from error
+    elif assertion_type in _LENGTH_ASSERTION_TYPES:
+        if isinstance(expected, bool) or not isinstance(expected, int):
+            raise TypeError(
+                f"{prefix}.expected must be an integer for '{assertion_type}'"
+            )
+        if expected < 0:
+            raise ValueError(
+                f"{prefix}.expected must be non-negative for '{assertion_type}'"
+            )
+
+    normalized: dict[str, Any] = {
+        "type": assertion_type,
+        "expected": expected,
+    }
+
+    if "description" in assertion and assertion["description"] is not None:
+        if not isinstance(assertion["description"], str):
+            raise TypeError(f"{prefix}.description must be a string")
+        normalized["description"] = assertion["description"]
+
+    return normalized
+
+
+def validate_assertions(assertions: Any) -> list[dict[str, Any]]:
+    """Validate a list of structured assertion dictionaries."""
+    if not isinstance(assertions, list):
+        raise TypeError("assertions must be a list")
+    return [
+        validate_assertion(item, index=index)
+        for index, item in enumerate(assertions)
+    ]
+
+
 class TestCase:
     """Represents a single structured AI agent skill test case."""
 
@@ -41,6 +123,7 @@ class TestCase:
         constraints: list[str] | None = None,
         expected_invariants: list[str] | None = None,
         environment: dict[str, Any] | None = None,
+        assertions: list[dict[str, Any]] | None = None,
     ) -> None:
         # Validate required fields
         if not isinstance(id, str):
@@ -75,6 +158,11 @@ class TestCase:
                 raise TypeError("Environment must be a dictionary")
             _validate_json_value(environment, "environment")
 
+        # Validate optional structured assertions (never inferred from expected_invariants)
+        validated_assertions = (
+            validate_assertions(assertions) if assertions is not None else []
+        )
+
         # Store independent deep copies so callers cannot mutate internal state
         self.id = id
         self.task = task
@@ -86,10 +174,14 @@ class TestCase:
             else []
         )
         self.environment = deepcopy(environment) if environment is not None else {}
+        self.assertions = deepcopy(validated_assertions)
 
     def to_dict(self) -> dict[str, Any]:
-        """Return a deep-copied dictionary representation of the test case."""
-        return {
+        """Return a deep-copied dictionary representation of the test case.
+
+        Omits ``assertions`` when empty to preserve v0.1.0 serialized format.
+        """
+        data: dict[str, Any] = {
             "id": self.id,
             "task": self.task,
             "context": deepcopy(self.context),
@@ -97,6 +189,9 @@ class TestCase:
             "expected_invariants": deepcopy(self.expected_invariants),
             "environment": deepcopy(self.environment),
         }
+        if self.assertions:
+            data["assertions"] = deepcopy(self.assertions)
+        return data
 
     @classmethod
     def from_dict(cls, data: dict[str, Any]) -> "TestCase":
@@ -115,6 +210,7 @@ class TestCase:
             constraints=data.get("constraints"),
             expected_invariants=data.get("expected_invariants"),
             environment=data.get("environment"),
+            assertions=data.get("assertions"),
         )
 
     def __eq__(self, other: object) -> bool:
@@ -127,6 +223,7 @@ class TestCase:
             and self.constraints == other.constraints
             and self.expected_invariants == other.expected_invariants
             and self.environment == other.environment
+            and self.assertions == other.assertions
         )
 
     def __repr__(self) -> str:
@@ -134,5 +231,6 @@ class TestCase:
             f"TestCase(id={self.id!r}, task={self.task!r}, "
             f"context={self.context!r}, constraints={self.constraints!r}, "
             f"expected_invariants={self.expected_invariants!r}, "
-            f"environment={self.environment!r})"
+            f"environment={self.environment!r}, "
+            f"assertions={self.assertions!r})"
         )

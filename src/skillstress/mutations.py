@@ -23,6 +23,27 @@ def _match_case(matched_text: str, replacement: str) -> str:
     return replacement
 
 
+def validate_operators(operators: list[str] | None) -> list[str]:
+    """Validate and return a list of unique mutation operator names."""
+    selected = (
+        list(operators) if operators is not None else list(MutationEngine.OPERATORS)
+    )
+    if not selected:
+        raise ValueError("Select at least one mutation operator")
+
+    seen: set[str] = set()
+    for operator in selected:
+        if not isinstance(operator, str):
+            raise TypeError(f"Mutation operator must be a string, got {type(operator).__name__}")
+        if operator not in MutationEngine.OPERATORS:
+            raise ValueError(f"Unknown mutation operator: {operator}")
+        if operator in seen:
+            raise ValueError(f"Duplicate mutation operator: {operator}")
+        seen.add(operator)
+
+    return selected
+
+
 class MutationEngine:
     """Applies controlled, deterministic mutations without modifying originals."""
 

@@ -7,8 +7,14 @@ from pathlib import Path
 import sys
 from typing import Any
 
+from skillstress.adapters import AgentAdapter, MockAdapter
 from skillstress.models import TestCase
-from skillstress.mutations import MutationEngine
+from skillstress.mutations import MutationEngine, validate_operators
+from skillstress.runner import execute_suite
+
+ADAPTER_REGISTRY: dict[str, type[MockAdapter]] = {
+    "mock": MockAdapter,
+}
 
 DEFAULT_SAMPLE_SUITE: dict[str, Any] = {
     "name": "SkillStress Sample Suite",
@@ -51,6 +57,23 @@ DEFAULT_SAMPLE_SUITE: dict[str, Any] = {
 
 def _reject_json_constant(token: str) -> None:
     raise ValueError(f"Invalid JSON constant: {token}")
+
+
+def _validate_output_path(input_file: Path, output_file: Path) -> None:
+    """Prevent writing output to a directory or overwriting the input suite."""
+    if output_file.exists() and output_file.is_dir():
+        raise ValueError(f"Output path is a directory: {output_file}")
+
+    if output_file.resolve() == input_file.resolve():
+        raise ValueError("Output path must be different from the input suite path")
+
+
+def _write_json(output_file: Path, payload: dict[str, Any]) -> None:
+    """Create parent directories and write strict UTF-8 JSON with trailing newline."""
+    output_file.parent.mkdir(parents=True, exist_ok=True)
+    with output_file.open("w", encoding="utf-8") as file:
+        json.dump(payload, file, indent=4, ensure_ascii=False, allow_nan=False)
+        file.write("\n")
 
 
 def _validate_and_parse_suite(file_path: str) -> tuple[dict[str, Any], list[TestCase]]:
@@ -118,10 +141,7 @@ def create_sample_suite(directory: str, force: bool = False) -> Path:
             f"Sample suite already exists: {output_file} (use --force to overwrite)"
         )
 
-    with output_file.open("w", encoding="utf-8") as file:
-        json.dump(deepcopy(DEFAULT_SAMPLE_SUITE), file, indent=4, ensure_ascii=False)
-        file.write("\n")
-
+    _write_json(output_file, deepcopy(DEFAULT_SAMPLE_SUITE))
     print(f"Sample suite created: {output_file}")
     return output_file
 
@@ -140,32 +160,11 @@ def mutate_suite(
 ) -> dict[str, Any]:
     """Load a suite, apply selected mutation operators, and export JSON output."""
     engine = MutationEngine(seed=seed)
-
-    selected_operators = (
-        list(operators) if operators is not None else list(engine.OPERATORS)
-    )
-
-    if not selected_operators:
-        raise ValueError("Select at least one mutation operator")
-
-    seen_operators: set[str] = set()
-    for operator in selected_operators:
-        if operator not in engine.OPERATORS:
-            raise ValueError(f"Unknown mutation operator: {operator}")
-        if operator in seen_operators:
-            raise ValueError(f"Duplicate mutation operator: {operator}")
-        seen_operators.add(operator)
+    selected_operators = validate_operators(operators)
 
     suite, test_cases = _validate_and_parse_suite(suite_path)
-
-    input_file = Path(suite_path)
     output_file = Path(output_path)
-
-    if output_file.exists() and output_file.is_dir():
-        raise ValueError(f"Output path is a directory: {output_file}")
-
-    if output_file.resolve() == input_file.resolve():
-        raise ValueError("Output path must be different from the input suite path")
+    _validate_output_path(Path(suite_path), output_file)
 
     results = []
     for original_case in test_cases:
@@ -188,11 +187,7 @@ def mutate_suite(
         "mutations": results,
     }
 
-    output_file.parent.mkdir(parents=True, exist_ok=True)
-
-    with output_file.open("w", encoding="utf-8") as file:
-        json.dump(output, file, indent=4, ensure_ascii=False, allow_nan=False)
-        file.write("\n")
+    _write_json(output_file, output)
 
     print("\nSkillStress Mutation Report")
     print("---------------------------")
@@ -203,6 +198,64 @@ def mutate_suite(
     print(f"\nOutput saved to: {output_file}")
 
     return output
+
+
+def create_adapter(adapter_name: str) -> AgentAdapter:
+    """Instantiate a registered adapter by name."""
+    if adapter_name not in ADAPTER_REGISTRY:
+        raise ValueError(
+            f"Unknown adapter: {adapter_name} "
+            f"(choose from {', '.join(sorted(ADAPTER_REGISTRY))})"
+        )
+    return ADAPTER_REGISTRY[adapter_name]()
+
+
+def run_suite(
+    suite_path: str,
+    output_path: str,
+    adapter_name: str = "mock",
+    operators: list[str] | None = None,
+    seed: int = 42,
+) -> dict[str, Any]:
+    """Load a suite, run original and mutated cases via an adapter, and save a report."""
+    adapter = create_adapter(adapter_name)
+    selected_operators = validate_operators(operators)
+    suite, test_cases = _validate_and_parse_suite(suite_path)
+
+    output_file = Path(output_path)
+    _validate_output_path(Path(suite_path), output_file)
+
+    report = execute_suite(
+        suite_name=suite.get("name", "Unnamed Suite"),
+        test_cases=test_cases,
+        adapter=adapter,
+        operators=selected_operators,
+        seed=seed,
+    )
+
+    _write_json(output_file, report)
+
+    overall = report["metrics"]["overall"]
+    pass_rate = overall["evaluation_pass_rate"]
+    pass_rate_display = f"{pass_rate:.1%}" if pass_rate is not None else "N/A"
+
+    print("\nSkillStress Execution Report")
+    print("----------------------------")
+    print(f"Adapter: {adapter.name}")
+    print(f"Original cases: {report['summary']['original_cases']}")
+    print(f"Executed cases: {report['summary']['executed_cases']}")
+    print(
+        f"Mutations: {report['summary']['applied_mutations']} applied, "
+        f"{report['summary']['skipped_mutations']} skipped"
+    )
+    print(
+        f"PASS: {overall['passed']} | FAIL: {overall['failed']} | "
+        f"ERROR: {overall['execution_errors']} | NOT_EVALUATED: {overall['not_evaluated']}"
+    )
+    print(f"Evaluation pass rate: {pass_rate_display}")
+    print(f"\nReport saved to: {output_file}")
+
+    return report
 
 
 def build_parser() -> argparse.ArgumentParser:
@@ -242,6 +295,35 @@ def build_parser() -> argparse.ArgumentParser:
         help="Choose specific mutation operators.",
     )
 
+    run_parser = subparsers.add_parser(
+        "run",
+        help="Execute original and mutated test cases through an adapter.",
+    )
+    run_parser.add_argument("suite", help="Path to the original JSON suite.")
+    run_parser.add_argument(
+        "--adapter",
+        default="mock",
+        choices=sorted(ADAPTER_REGISTRY),
+        help="Adapter used to execute test cases.",
+    )
+    run_parser.add_argument(
+        "--out",
+        default="output/report.json",
+        help="Output JSON report file.",
+    )
+    run_parser.add_argument(
+        "--seed",
+        type=int,
+        default=42,
+        help="Random seed for reproducible mutations.",
+    )
+    run_parser.add_argument(
+        "--operators",
+        nargs="+",
+        choices=MutationEngine.OPERATORS,
+        help="Choose specific mutation operators.",
+    )
+
     return parser
 
 
@@ -257,6 +339,14 @@ def main(argv: list[str] | None = None) -> int:
             mutate_suite(
                 suite_path=args.suite,
                 output_path=args.out,
+                operators=args.operators,
+                seed=args.seed,
+            )
+        elif args.command == "run":
+            run_suite(
+                suite_path=args.suite,
+                output_path=args.out,
+                adapter_name=args.adapter,
                 operators=args.operators,
                 seed=args.seed,
             )
